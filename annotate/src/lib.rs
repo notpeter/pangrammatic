@@ -25,7 +25,6 @@ mod align;
 mod annotate;
 mod extract;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -89,10 +88,9 @@ pub struct Connection {
 /// Exit code when Pangram reports a terminal failure for at least one
 /// document even though every HTTP request succeeded.
 pub const EXIT_TASK_FAILED: i32 = 3;
-/// Blocks with fewer words than this (list markers such as "1.", stray
-/// headings) are highlighted but get no margin note, so their note does not
-/// land on top of the note for the block that follows on the same line.
-const MIN_NOTE_WORDS: u32 = 3;
+/// Blocks with fewer words than this (list markers such as "2.") are not
+/// highlighted; their classification is noise.
+const MIN_BLOCK_WORDS: u32 = 3;
 
 /// A classification result plus the raw response body to store.
 struct Outcome {
@@ -351,8 +349,8 @@ fn save_history(history: &History, out: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// Writes `annotated.pdf`: the document summary first, then for each block
-/// its note followed by the highlights it covers.
+/// Writes `annotated.pdf`: the document summary note, then the highlights
+/// for each block.
 fn annotate_document(doc: &mut Document, status: &TaskStatus) -> Result<()> {
     let mut annotations = vec![Annotation::Note(Note {
         page: 1,
@@ -547,8 +545,8 @@ fn load_saved_response(path: &Path) -> Result<Outcome> {
     })
 }
 
-/// For every window, a margin note carrying the window's stats followed by
-/// one highlight per page the window touches.
+/// For every window, one highlight per page it touches, carrying the
+/// window's stats in its popup.
 fn build_annotations(extracted: &extract::Extracted, status: &TaskStatus) -> Vec<Annotation> {
     let remote: Vec<char> = status.text.as_deref().unwrap_or("").chars().collect();
     let alignment = Alignment::new(&extracted.chars, &remote);
@@ -560,17 +558,13 @@ fn build_annotations(extracted: &extract::Extracted, status: &TaskStatus) -> Vec
         );
     }
 
-    // Left edge of the text on each page, so notes form one column in the
-    // margin instead of sitting on list markers or indents.
-    let mut page_left: HashMap<u32, f64> = HashMap::new();
-    for g in extracted.glyphs.iter().flatten() {
-        let left = page_left.entry(g.page).or_insert(f64::INFINITY);
-        *left = left.min(g.x0);
-    }
-
     let mut annotations = Vec::new();
     let total = status.windows.len();
     for (i, w) in status.windows.iter().enumerate() {
+        if w.word_count < MIN_BLOCK_WORDS {
+            tracing::debug!(window = i + 1, words = w.word_count, "skipping short window");
+            continue;
+        }
         let glyphs: Vec<_> = alignment
             .local_indices(w.start_index as usize, w.end_index as usize)
             .into_iter()
@@ -580,8 +574,8 @@ fn build_annotations(extracted: &extract::Extracted, status: &TaskStatus) -> Vec
             tracing::warn!(window = i, label = %w.label, "no glyphs found for window; skipping");
             continue;
         }
-        let title = format!("Pangram block {} of {total}: {}", i + 1, w.label);
-        let contents = window_stats(w, i, total);
+        let title = format!("Block {} of {total}", i + 1);
+        let contents = window_stats(w);
         let color = color_for(&w.label, &w.confidence);
 
         let groups = annotate::group_lines(&glyphs);
@@ -594,25 +588,6 @@ fn build_annotations(extracted: &extract::Extracted, status: &TaskStatus) -> Vec
             pages = ?groups.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
             "window mapped"
         );
-        if let Some((page, rects)) = groups.first().filter(|_| w.word_count >= MIN_NOTE_WORDS) {
-            // Put the note in the margin, left of the page's text and level
-            // with the top of the block's first line.
-            let first = rects[0];
-            let left = page_left
-                .get(page)
-                .copied()
-                .unwrap_or(first.x0)
-                .min(first.x0);
-            annotations.push(Annotation::Note(Note {
-                page: *page,
-                anchor: Some((left - 26.0, first.y1 - 18.0)),
-                color,
-                icon: "Note",
-                title: title.clone(),
-                contents: contents.clone(),
-                name: format!("pangram-block-{}", i + 1),
-            }));
-        }
         for (page, rects) in groups {
             annotations.push(Annotation::Highlight(Highlight {
                 page,
@@ -626,29 +601,25 @@ fn build_annotations(extracted: &extract::Extracted, status: &TaskStatus) -> Vec
     annotations
 }
 
-/// The per-window statistics shown in a block's note and highlight popup.
-fn window_stats(w: &Window, index: usize, total: usize) -> String {
+/// The per-window statistics shown in a block's highlight popup.
+fn window_stats(w: &Window) -> String {
+    // Kept to a few short lines: Preview's popup is small and fixed-size.
     let mut s = format!(
-        "Block {} of {total}: {}\nConfidence: {}\nAI assistance score: {:.3}",
-        index + 1,
-        w.label,
-        w.confidence,
-        w.ai_assistance_score,
+        "Score: {:.3} ({})\nConfidence: {}",
+        w.ai_assistance_score, w.label, w.confidence,
     );
     match (w.is_humanized, w.humanizer_score) {
         (Some(h), Some(score)) => {
-            s.push_str(&format!("\nHumanized: {} (score {score:.3})", yes_no(h)))
+            s.push_str(&format!("\nHumanized: {} ({score:.3})", yes_no(h)))
         }
         (Some(h), None) => s.push_str(&format!("\nHumanized: {}", yes_no(h))),
-        (None, Some(score)) => s.push_str(&format!("\nHumanizer score: {score:.3}")),
+        (None, Some(score)) => s.push_str(&format!("\nHumanizer: {score:.3}")),
         (None, None) => {}
     }
     s.push_str(&format!(
-        "\nWords: {}\nTokens: {}\nCharacters: {}-{} ({} chars)\n\n{}",
+        "\n{} words, {} tokens, {} chars\n\"{}\"",
         w.word_count,
         w.token_length,
-        w.start_index,
-        w.end_index,
         w.end_index.saturating_sub(w.start_index),
         excerpt(&w.text),
     ));
@@ -657,44 +628,60 @@ fn window_stats(w: &Window, index: usize, total: usize) -> String {
 
 fn yes_no(b: bool) -> &'static str {
     if b {
-        "yes"
+        "Yes"
     } else {
-        "no"
+        "No"
     }
 }
 
-/// Highlight colour for a window: the label picks the hue and the
-/// confidence picks how strong it is, so a low-confidence block is a pale
-/// tint of the same colour as a high-confidence one.
+/// Stops of the human-to-AI highlight gradient, green to red.
+const GRADIENT: [(u8, u8, u8); 5] = [
+    (0x44, 0xce, 0x1b), // human, high confidence
+    (0xbb, 0xdb, 0x44), // human, medium
+    (0xf7, 0xe3, 0x79), // low confidence, either way
+    (0xf2, 0xa1, 0x34), // AI, medium
+    (0xee, 0x6d, 0x6d), // AI, high confidence (#e51f1f lightened for legibility)
+];
+
+/// Highlight colour for a window: a point on [`GRADIENT`] from -1 (human,
+/// high confidence) to 1 (AI, high confidence). AI-assisted blocks go half
+/// as far toward AI.
 fn color_for(label_text: &str, confidence: &str) -> (f32, f32, f32) {
     let lower = label_text.to_ascii_lowercase();
-    let base = if label_text == label::HUMAN_WRITTEN || lower.contains("human") {
-        (0.30, 0.80, 0.30) // green
+    let direction = if label_text == label::HUMAN_WRITTEN || lower.contains("human") {
+        -1.0
     } else if label_text == label::AI_ASSISTED || lower.contains("assist") {
-        (1.0, 0.70, 0.0) // amber
+        0.5
     } else if label_text == label::AI_GENERATED || lower.contains("ai") {
-        (1.0, 0.30, 0.30) // red
+        1.0
     } else {
-        (0.60, 0.60, 0.60) // grey
+        return (0.60, 0.60, 0.60); // grey
     };
-    // Fraction of the base colour kept; the rest is white.
     let strength = match confidence.to_ascii_lowercase().as_str() {
-        "high" => 0.70,
-        "medium" => 0.45,
-        "low" => 0.22,
-        _ => 0.45,
+        "high" => 1.0,
+        "low" => 0.0,
+        _ => 0.5,
     };
-    let mix = |c: f32| 1.0 - (1.0 - c) * strength;
-    (mix(base.0), mix(base.1), mix(base.2))
+    gradient_at(direction * strength)
 }
 
-/// The first line of a block, cut to 30 characters.
+/// Linear interpolation along [`GRADIENT`] for `t` in [-1, 1].
+fn gradient_at(t: f32) -> (f32, f32, f32) {
+    let pos = (t.clamp(-1.0, 1.0) + 1.0) / 2.0 * (GRADIENT.len() - 1) as f32;
+    let i = (pos.floor() as usize).min(GRADIENT.len() - 2);
+    let f = pos - i as f32;
+    let (a, b) = (GRADIENT[i], GRADIENT[i + 1]);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f) / 255.0;
+    (lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2))
+}
+
+/// The start of a block with whitespace runs (including newlines)
+/// collapsed to single spaces, cut to 30 characters.
 fn excerpt(text: &str) -> String {
     const MAX: usize = 30;
-    let trimmed = text.trim();
-    let first_line = trimmed.lines().next().unwrap_or("");
-    let short: String = first_line.chars().take(MAX).collect();
-    if short.chars().count() < trimmed.chars().count() {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = flat.chars().take(MAX).collect();
+    if short.chars().count() < flat.chars().count() {
         format!("{}...", short.trim_end())
     } else {
         short
@@ -703,7 +690,7 @@ fn excerpt(text: &str) -> String {
 
 fn summary(status: &TaskStatus) -> String {
     let mut s = format!(
-        "Pangram {}\n{}\n{}\n\nAI: {:.1}%\nAI-assisted: {:.1}%\nHuman: {:.1}%\nSegments: {} AI, {} AI-assisted, {} human\nBlocks: {} (each has its own note in the margin)\n\nColours: red = AI-Generated, amber = AI-Assisted, green = Human Written.\nStrong = high confidence, medium = medium, pale = low.",
+        "Pangram {}\n{}\n{}\n\nAI: {:.1}%\nAI-assisted: {:.1}%\nHuman: {:.1}%\nSegments: {} AI, {} AI-assisted, {} human\nBlocks: {} (click a highlight for its stats)\n\nColours run green (human, high confidence) through yellow (low confidence) to red (AI, high confidence). AI-assisted is orange-yellow.",
         status.version.as_deref().unwrap_or(""),
         status.headline.as_deref().unwrap_or(""),
         status.prediction.as_deref().unwrap_or(""),
@@ -726,6 +713,18 @@ fn summary(status: &TaskStatus) -> String {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn colors_follow_gradient() {
+        let rgb = |c: (u8, u8, u8)| (c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0);
+        assert_eq!(color_for(label::HUMAN_WRITTEN, "High"), rgb(GRADIENT[0]));
+        assert_eq!(color_for(label::HUMAN_WRITTEN, "Medium"), rgb(GRADIENT[1]));
+        assert_eq!(color_for(label::HUMAN_WRITTEN, "Low"), rgb(GRADIENT[2]));
+        assert_eq!(color_for(label::AI_GENERATED, "Low"), rgb(GRADIENT[2]));
+        assert_eq!(color_for(label::AI_GENERATED, "Medium"), rgb(GRADIENT[3]));
+        assert_eq!(color_for(label::AI_GENERATED, "High"), rgb(GRADIENT[4]));
+        assert_eq!(color_for(label::AI_ASSISTED, "High"), rgb(GRADIENT[3]));
+    }
 
     /// A parser with nothing but the shared options, so the tests cover
     /// what both front ends flatten in.

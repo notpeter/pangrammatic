@@ -82,7 +82,34 @@ pub fn group_lines(glyphs: &[Glyph]) -> Vec<(u32, Vec<Rect>)> {
     if let Some((page, cur, _)) = current.take() {
         push_rect(&mut pages, page, cur);
     }
+    for (_, rects) in &mut pages {
+        close_line_gaps(rects);
+    }
     pages
+}
+
+/// Extends each line rectangle to meet the nearest line below it (in the
+/// same column) halfway across the leading, so a block reads as one band
+/// instead of stripes. Gaps larger than normal leading (paragraph breaks)
+/// are kept.
+fn close_line_gaps(rects: &mut [Rect]) {
+    const MAX_GAP: f64 = 0.6; // relative to the upper line's height
+    for i in 0..rects.len() {
+        let upper = rects[i];
+        let below = (0..rects.len())
+            .filter(|&j| {
+                let lower = rects[j];
+                j != i && lower.x0 < upper.x1 && upper.x0 < lower.x1 && lower.y1 < upper.y0
+            })
+            .min_by(|&a, &b| rects[b].y1.total_cmp(&rects[a].y1));
+        let Some(j) = below else { continue };
+        let gap = upper.y0 - rects[j].y1;
+        if gap <= MAX_GAP * (upper.y1 - upper.y0) {
+            let mid = (upper.y0 + rects[j].y1) / 2.0;
+            rects[i].y0 = mid;
+            rects[j].y1 = mid;
+        }
+    }
 }
 
 fn same_line(cur: &Rect, g: &Glyph) -> bool {
@@ -238,7 +265,8 @@ fn add_note(doc: &mut Document, page_id: ObjectId, note: &Note) -> Result<Object
         "Name" => Object::Name(note.icon.as_bytes().to_vec()),
         "Rect" => Object::Array(vec![real(x), real(y), real(x + NOTE_SIZE), real(y + NOTE_SIZE)]),
         "C" => Object::Array(vec![Object::Real(red), Object::Real(green), Object::Real(blue)]),
-        "F" => Object::Integer(4),
+        // Print | Locked | LockedContents: not movable or editable.
+        "F" => Object::Integer(4 | 128 | 512),
         "T" => Object::string_literal(pdf_text(&note.title)),
         "Contents" => Object::string_literal(pdf_text(&note.contents)),
         "NM" => Object::string_literal(note.name.as_str()),
@@ -330,4 +358,41 @@ fn pdf_text(s: &str) -> Vec<u8> {
         out.extend_from_slice(&unit.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x0: f64, y0: f64, x1: f64, y1: f64) -> Rect {
+        Rect { x0, y0, x1, y1 }
+    }
+
+    #[test]
+    fn line_gaps_close_but_paragraph_gaps_stay() {
+        let mut rects = vec![
+            r(72.0, 700.0, 500.0, 711.0),
+            r(72.0, 685.0, 500.0, 696.0), // 4pt leading: closed
+            r(72.0, 660.0, 500.0, 671.0), // 14pt paragraph gap: kept
+        ];
+        close_line_gaps(&mut rects);
+        assert_eq!(rects[0].y0, 698.0);
+        assert_eq!(rects[1].y1, 698.0);
+        assert_eq!(rects[1].y0, 685.0);
+        assert_eq!(rects[2].y1, 671.0);
+    }
+
+    #[test]
+    fn table_rows_drawn_across_columns_close_per_column() {
+        // Row by row: left cell, right cell, then the next row.
+        let mut rects = vec![
+            r(72.0, 700.0, 200.0, 711.0),
+            r(300.0, 700.0, 450.0, 711.0),
+            r(72.0, 685.0, 200.0, 696.0),
+            r(300.0, 685.0, 450.0, 696.0),
+        ];
+        close_line_gaps(&mut rects);
+        assert_eq!([rects[0].y0, rects[1].y0], [698.0, 698.0]);
+        assert_eq!([rects[2].y1, rects[3].y1], [698.0, 698.0]);
+    }
 }

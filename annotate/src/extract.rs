@@ -74,12 +74,90 @@ impl Line {
     }
 }
 
+/// A page's lines and vertical extent, held until all pages are seen so
+/// running headers and footers can be recognized.
+struct Page {
+    lines: Vec<Line>,
+    lly: f64,
+    ury: f64,
+}
+
+impl Page {
+    /// True if `line` lies in the top or bottom margin band of the page.
+    fn in_margin(&self, line: &Line) -> bool {
+        const BAND: f64 = 0.12;
+        let band = (self.ury - self.lly) * BAND;
+        line.y >= self.ury - band || line.y <= self.lly + band
+    }
+}
+
+/// Normalizes a line for header/footer matching: digit runs (page numbers)
+/// become `#` and whitespace is collapsed.
+fn running_key(chars: &[char]) -> String {
+    let mut key = String::new();
+    let mut prev = ' ';
+    for &c in chars {
+        let c = if c.is_ascii_digit() {
+            '#'
+        } else if c.is_whitespace() {
+            ' '
+        } else {
+            c
+        };
+        if (c == '#' || c == ' ') && prev == c {
+            continue;
+        }
+        key.push(c);
+        prev = c;
+    }
+    key.trim().to_string()
+}
+
+/// Removes running headers and footers: lines in a page's margin band whose
+/// normalized text recurs at about the same height on at least one other page.
+fn strip_running_lines(pages: &mut [Page]) {
+    let candidates: Vec<Vec<(usize, String, f64, f64)>> = pages
+        .iter()
+        .map(|p| {
+            p.lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| p.in_margin(l))
+                .map(|(i, l)| (i, running_key(&l.chars), l.y, l.font_size))
+                .filter(|(_, k, _, _)| !k.is_empty())
+                .collect()
+        })
+        .collect();
+    for (pi, page) in pages.iter_mut().enumerate() {
+        let mut drop: Vec<usize> = candidates[pi]
+            .iter()
+            .filter(|(_, key, y, fs)| {
+                candidates.iter().enumerate().any(|(pj, other)| {
+                    pj != pi
+                        && other
+                            .iter()
+                            .any(|(_, k, oy, _)| k == key && (oy - y).abs() <= *fs)
+                })
+            })
+            .map(|(i, ..)| *i)
+            .collect();
+        drop.sort_unstable();
+        for i in drop.into_iter().rev() {
+            page.lines.remove(i);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Collector {
     out: Extracted,
     page: u32,
     /// Lines of the current page, in the order the content stream drew them.
     lines: Vec<Line>,
+    /// Vertical extent of the current page's media box.
+    page_y: (f64, f64),
+    /// Finished pages, written out by [`Collector::finish`].
+    pages: Vec<Page>,
     // Layout state mirroring pdf_extract::PlainTextOutput.
     last_end: f64,
     last_y: f64,
@@ -131,10 +209,26 @@ impl Collector {
         }
     }
 
-    /// Writes the current page's lines to the output.
-    fn flush_page(&mut self) {
-        let mut lines = std::mem::take(&mut self.lines);
-        Self::merge_markers(&mut lines);
+    /// Strips running headers and footers and writes all pages to the output.
+    fn finish(mut self) -> Extracted {
+        let mut pages = std::mem::take(&mut self.pages);
+        strip_running_lines(&mut pages);
+        for page in pages {
+            self.write_page(page.lines);
+            // Separate pages with a blank line so paragraphs never merge
+            // across a page break.
+            if !self.out.chars.is_empty() && !self.out.chars.ends_with(&['\n', '\n']) {
+                if !self.out.chars.ends_with(&['\n']) {
+                    self.push('\n', None);
+                }
+                self.push('\n', None);
+            }
+        }
+        self.out
+    }
+
+    /// Writes one page's lines to the output.
+    fn write_page(&mut self, lines: Vec<Line>) {
         let mut prev: Option<(f64, f64)> = None;
         for line in lines {
             if let Some((py, _)) = prev {
@@ -156,24 +250,20 @@ impl OutputDev for Collector {
     fn begin_page(
         &mut self,
         page_num: u32,
-        _media_box: &MediaBox,
+        media_box: &MediaBox,
         _art_box: Option<(f64, f64, f64, f64)>,
     ) -> Result<(), OutputError> {
         self.page = page_num;
+        self.page_y = (media_box.lly, media_box.ury);
         self.out.page_count = self.out.page_count.max(page_num);
         Ok(())
     }
 
     fn end_page(&mut self) -> Result<(), OutputError> {
-        self.flush_page();
-        // Separate pages with a blank line so paragraphs never merge across
-        // a page break.
-        if !self.out.chars.is_empty() && !self.out.chars.ends_with(&['\n', '\n']) {
-            if !self.out.chars.ends_with(&['\n']) {
-                self.push('\n', None);
-            }
-            self.push('\n', None);
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        Self::merge_markers(&mut lines);
+        let (lly, ury) = self.page_y;
+        self.pages.push(Page { lines, lly, ury });
         self.last_end = 100000.0;
         self.first_char = false;
         Ok(())
@@ -263,7 +353,7 @@ impl OutputDev for Collector {
 pub fn extract(doc: &lopdf::Document) -> Result<Extracted, OutputError> {
     let mut collector = Collector::new();
     pdf_extract::output_doc(doc, &mut collector)?;
-    Ok(collector.out)
+    Ok(collector.finish())
 }
 
 #[cfg(test)]
@@ -319,5 +409,40 @@ mod tests {
         ];
         Collector::merge_markers(&mut lines);
         assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn running_headers_and_footers_are_stripped() {
+        let page = |n: u32, body: &str| Page {
+            lines: vec![
+                line(770.0, 72.0, "Report Title"),
+                line(700.0, 72.0, body),
+                line(700.0 - 14.0, 72.0, "Report Title"), // in body: kept
+                line(30.0, 72.0, &format!("Doc Name Page {n} of 12")),
+            ],
+            lly: 0.0,
+            ury: 792.0,
+        };
+        let mut pages = vec![page(9, "first"), page(10, "second"), page(11, "third")];
+        // A margin line unique to one page is kept.
+        pages[2].lines.push(line(40.0, 72.0, "Footnote 1"));
+        strip_running_lines(&mut pages);
+        let texts: Vec<Vec<String>> = pages
+            .iter()
+            .map(|p| p.lines.iter().map(text).collect())
+            .collect();
+        assert_eq!(texts[0], ["first", "Report Title"]);
+        assert_eq!(texts[2], ["third", "Report Title", "Footnote 1"]);
+    }
+
+    #[test]
+    fn single_page_keeps_margins() {
+        let mut pages = vec![Page {
+            lines: vec![line(770.0, 72.0, "Title"), line(30.0, 72.0, "1")],
+            lly: 0.0,
+            ury: 792.0,
+        }];
+        strip_running_lines(&mut pages);
+        assert_eq!(pages[0].lines.len(), 2);
     }
 }
